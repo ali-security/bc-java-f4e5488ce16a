@@ -3,6 +3,9 @@ package org.bouncycastle.asn1.cms.test;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 
+import org.bouncycastle.asn1.ASN1Encodable;
+import org.bouncycastle.asn1.ASN1EncodableVector;
+import org.bouncycastle.asn1.ASN1Integer;
 import org.bouncycastle.asn1.ASN1OctetStringParser;
 import org.bouncycastle.asn1.ASN1Primitive;
 import org.bouncycastle.asn1.ASN1SequenceParser;
@@ -10,7 +13,13 @@ import org.bouncycastle.asn1.ASN1Set;
 import org.bouncycastle.asn1.ASN1SetParser;
 import org.bouncycastle.asn1.ASN1StreamParser;
 import org.bouncycastle.asn1.BERTags;
+import org.bouncycastle.asn1.DEROctetString;
 import org.bouncycastle.asn1.DERSet;
+import org.bouncycastle.asn1.DERTaggedObject;
+import org.bouncycastle.asn1.DLSequence;
+import org.bouncycastle.asn1.cms.Attribute;
+import org.bouncycastle.asn1.cms.AuthenticatedData;
+import org.bouncycastle.asn1.cms.CMSAttributes;
 import org.bouncycastle.asn1.cms.CMSObjectIdentifiers;
 import org.bouncycastle.asn1.cms.CompressedData;
 import org.bouncycastle.asn1.cms.ContentInfo;
@@ -22,6 +31,10 @@ import org.bouncycastle.asn1.cms.KEKRecipientInfo;
 import org.bouncycastle.asn1.cms.KeyTransRecipientInfo;
 import org.bouncycastle.asn1.cms.RecipientInfo;
 import org.bouncycastle.asn1.cms.SignedData;
+import org.bouncycastle.asn1.nist.NISTObjectIdentifiers;
+import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
+import org.bouncycastle.util.Strings;
 import org.bouncycastle.util.encoders.Base64;
 import org.bouncycastle.util.io.Streams;
 import org.bouncycastle.util.test.SimpleTestResult;
@@ -301,6 +314,102 @@ public class CMSTest
         }
     }
 
+    /**
+     * Build the encoding of an AuthenticatedData by hand, optionally including the
+     * [1] digestAlgorithm and [2] authAttrs fields, and return the content of the
+     * re-parsed ContentInfo - i.e. what a receiver would see on the wire.
+     */
+    private ASN1Encodable buildAuthenticatedData(boolean withDigestAlgorithm, boolean withAuthAttrs)
+        throws Exception
+    {
+        ContentInfo envInfo = ContentInfo.getInstance(ASN1Primitive.fromByteArray(envDataKEK));
+        ASN1Set recipientInfos = EnvelopedData.getInstance(envInfo.getContent()).getRecipientInfos();
+
+        ASN1EncodableVector v = new ASN1EncodableVector();
+
+        v.add(new ASN1Integer(0));
+        v.add(recipientInfos);
+        v.add(new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA256));
+        if (withDigestAlgorithm)
+        {
+            v.add(new DERTaggedObject(false, 1, new AlgorithmIdentifier(NISTObjectIdentifiers.id_sha256)));
+        }
+        v.add(new ContentInfo(CMSObjectIdentifiers.data, new DEROctetString(Strings.toByteArray("Eric H. Echidna"))));
+        if (withAuthAttrs)
+        {
+            v.add(new DERTaggedObject(false, 2, new DERSet(
+                new Attribute(CMSAttributes.contentType, new DERSet(CMSObjectIdentifiers.data)))));
+        }
+        v.add(new DEROctetString(new byte[32]));
+
+        ContentInfo info = new ContentInfo(CMSObjectIdentifiers.authenticatedData, new DLSequence(v));
+
+        return ContentInfo.getInstance(ASN1Primitive.fromByteArray(info.getEncoded())).getContent();
+    }
+
+    private TestResult authenticatedDataTest()
+    {
+        try
+        {
+            //
+            // RFC 5652 sec 9.1: digestAlgorithm and authAttrs are set together. When digestAlgorithm
+            // is absent the MAC covers only the content, so authAttrs inserted into such a message
+            // would never have been authenticated - the parse must reject the mismatched pairing.
+            //
+            try
+            {
+                AuthenticatedData.getInstance(buildAuthenticatedData(false, true));
+
+                return new SimpleTestResult(false, getName() + ": AuthenticatedData must reject authAttrs without digestAlgorithm");
+            }
+            catch (IllegalArgumentException e)
+            {
+                if (!"digestAlgorithm and authAttrs must be set together".equals(e.getMessage()))
+                {
+                    return new SimpleTestResult(false, getName() + ": AuthenticatedData authAttrs without digestAlgorithm, wrong message: " + e.getMessage());
+                }
+            }
+
+            //
+            // the mirror case: digestAlgorithm present, authAttrs absent.
+            //
+            try
+            {
+                AuthenticatedData.getInstance(buildAuthenticatedData(true, false));
+
+                return new SimpleTestResult(false, getName() + ": AuthenticatedData must reject digestAlgorithm without authAttrs");
+            }
+            catch (IllegalArgumentException e)
+            {
+                if (!"digestAlgorithm and authAttrs must be set together".equals(e.getMessage()))
+                {
+                    return new SimpleTestResult(false, getName() + ": AuthenticatedData digestAlgorithm without authAttrs, wrong message: " + e.getMessage());
+                }
+            }
+
+            //
+            // well-formed messages still parse.
+            //
+            AuthenticatedData authData = AuthenticatedData.getInstance(buildAuthenticatedData(true, true));
+            if (authData.getDigestAlgorithm() == null || authData.getAuthAttrs() == null)
+            {
+                return new SimpleTestResult(false, getName() + ": AuthenticatedData with digestAlgorithm and authAttrs failed to parse");
+            }
+
+            authData = AuthenticatedData.getInstance(buildAuthenticatedData(false, false));
+            if (authData.getDigestAlgorithm() != null || authData.getAuthAttrs() != null)
+            {
+                return new SimpleTestResult(false, getName() + ": AuthenticatedData without digestAlgorithm and authAttrs failed to parse");
+            }
+
+            return new SimpleTestResult(true, getName() + ": Okay");
+        }
+        catch (Exception e)
+        {
+            return new SimpleTestResult(false, getName() + ": CMS authenticated failed - " + e.toString(), e);
+        }
+    }
+
     public TestResult perform()
     {
         TestResult  res = compressionTest();
@@ -315,8 +424,14 @@ public class CMSTest
         {
             return res;
         }
-        
-        return signedTest();
+
+        res = signedTest();
+        if (!res.isSuccessful())
+        {
+            return res;
+        }
+
+        return authenticatedDataTest();
     }
 
     public String getName()
